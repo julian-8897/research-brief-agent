@@ -121,21 +121,24 @@ class OpenAICompatibleProvider:
         )
 
     def _should_disable_deepseek_thinking(self) -> bool:
-        """Use standard assistant content for DeepSeek V4 flash agent calls.
+        """Use standard assistant content for DeepSeek Flash agent calls.
 
-        DeepSeek V4 flash currently defaults to a thinking response mode where
+        DeepSeek Flash defaults to a thinking response mode where
         small completions can spend the whole budget in ``reasoning_content`` and
         return empty ``content``. This agent expects normal Chat Completions text
         and tool calls, so disable thinking only for the official DeepSeek API
-        and V4 model family.
+        and supported DeepSeek model names.
         """
 
         if not self._base_url:
             return False
         hostname = urlparse(self._base_url).hostname or ""
-        return hostname.endswith("deepseek.com") and self.model.lower().startswith(
-            "deepseek-v4"
-        )
+        official_host = hostname == "deepseek.com" or hostname.endswith(".deepseek.com")
+        return official_host and self.model.casefold() in {
+            "deepseek-flash",
+            "deepseek-v4-flash",
+            "deepseek-v4-pro",
+        }
 
     @staticmethod
     def _to_messages(message: Message) -> list[dict[str, Any]]:

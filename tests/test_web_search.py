@@ -101,6 +101,50 @@ def test_exa_search_wraps_http_errors_as_recoverable():
         provider.search("latest model", max_results=5)
 
 
+def test_exa_contents_reads_only_approved_https_source():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "url": "https://fastapi.tiangolo.com/tutorial/background-tasks/",
+                        "text": "Long source text",
+                        "highlights": ["Read this claim in the documentation."],
+                    }
+                ],
+                "costDollars": {"total": 0.002},
+            },
+        )
+
+    provider = ExaWebSearchProvider(
+        Settings(exa_api_key="exa-secret"),
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    allowed = ("fastapi.tiangolo.com",)
+    result = provider.read(
+        "https://fastapi.tiangolo.com/tutorial/background-tasks/",
+        query="background tasks",
+        allowed_domains=allowed,
+    )
+    assert seen["url"] == "https://api.exa.ai/contents"
+    assert seen["body"]["urls"] == [
+        "https://fastapi.tiangolo.com/tutorial/background-tasks/"
+    ]
+    assert result.highlights == ("Read this claim in the documentation.",)
+    assert result.estimated_cost_usd == 0.002
+    with pytest.raises(ValueError, match="outside the allowed"):
+        provider.read(
+            "https://example.com/private",
+            query="background tasks",
+            allowed_domains=allowed,
+        )
+
+
 def test_web_search_provider_requires_feature_and_key():
     assert (
         build_web_search_provider(

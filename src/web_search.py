@@ -10,6 +10,7 @@ import httpx
 from src.settings import Settings
 
 _EXA_SEARCH_URL = "https://api.exa.ai/search"
+_EXA_CONTENTS_URL = "https://api.exa.ai/contents"
 _MAX_HIGHLIGHT_CHARS = 2000
 _MAX_QUERY_CHARS = 1000
 _MAX_TIMEOUT_S = 30.0
@@ -35,6 +36,14 @@ class WebSearchResponse:
     estimated_cost_usd: float = 0.0
 
 
+@dataclass(frozen=True)
+class WebContentResponse:
+    text: str
+    highlights: tuple[str, ...] = ()
+    request_id: str | None = None
+    estimated_cost_usd: float = 0.0
+
+
 class WebSearchProvider(Protocol):
     name: str
 
@@ -45,7 +54,16 @@ class WebSearchProvider(Protocol):
         max_results: int,
         start_published_date: str | None = None,
         end_published_date: str | None = None,
+        allowed_domains: tuple[str, ...] | None = None,
     ) -> WebSearchResponse: ...
+
+    def read(
+        self,
+        url: str,
+        *,
+        query: str,
+        allowed_domains: tuple[str, ...] | None = None,
+    ) -> WebContentResponse: ...
 
 
 class ExaWebSearchProvider:
@@ -80,6 +98,7 @@ class ExaWebSearchProvider:
         max_results: int,
         start_published_date: str | None = None,
         end_published_date: str | None = None,
+        allowed_domains: tuple[str, ...] | None = None,
     ) -> WebSearchResponse:
         query = query.strip()[:_MAX_QUERY_CHARS]
         if not query:
@@ -96,8 +115,13 @@ class ExaWebSearchProvider:
                 }
             },
         }
-        if self._allowed_domains:
-            payload["includeDomains"] = list(self._allowed_domains)
+        domains = (
+            tuple(_normalise_domain(domain) for domain in allowed_domains)
+            if allowed_domains is not None
+            else self._allowed_domains
+        )
+        if domains:
+            payload["includeDomains"] = list(domains)
         if start_published_date:
             payload["startPublishedDate"] = _normalise_published_date(
                 start_published_date
@@ -117,7 +141,7 @@ class ExaWebSearchProvider:
         results: list[WebSearchHit] = []
         seen_urls: set[str] = set()
         for raw in body["results"]:
-            hit = self._parse_hit(raw)
+            hit = self._parse_hit(raw, domains)
             if hit is None or hit.url in seen_urls:
                 continue
             seen_urls.add(hit.url)
@@ -131,6 +155,9 @@ class ExaWebSearchProvider:
         )
 
     def _post(self, payload: dict[str, Any]) -> httpx.Response:
+        return self._post_to(_EXA_SEARCH_URL, payload)
+
+    def _post_to(self, endpoint: str, payload: dict[str, Any]) -> httpx.Response:
         kwargs = {
             "headers": {
                 "x-api-key": self._api_key,
@@ -140,14 +167,72 @@ class ExaWebSearchProvider:
             "timeout": self._timeout,
         }
         if self._client is not None:
-            return self._client.post(_EXA_SEARCH_URL, **kwargs)
-        return httpx.post(_EXA_SEARCH_URL, **kwargs)
+            return self._client.post(endpoint, **kwargs)
+        return httpx.post(endpoint, **kwargs)
 
-    def _parse_hit(self, raw: Any) -> WebSearchHit | None:
+    def read(
+        self,
+        url: str,
+        *,
+        query: str,
+        allowed_domains: tuple[str, ...] | None = None,
+    ) -> WebContentResponse:
+        domains = (
+            tuple(_normalise_domain(domain) for domain in allowed_domains)
+            if allowed_domains is not None
+            else self._allowed_domains
+        )
+        if not _allowed_https_url(url, domains):
+            raise ValueError("source URL is outside the allowed HTTPS domains")
+        try:
+            response = self._post_to(
+                _EXA_CONTENTS_URL,
+                {
+                    "urls": [url],
+                    "text": True,
+                    "highlights": {
+                        "query": query[:_MAX_QUERY_CHARS],
+                        "maxCharacters": 8000,
+                    },
+                },
+            )
+            response.raise_for_status()
+            body = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise WebSearchError(f"Exa contents failed: {exc}") from exc
+        if not isinstance(body, dict) or not isinstance(body.get("results"), list):
+            raise WebSearchError("Exa contents returned an invalid response")
+        for item in body["results"]:
+            if isinstance(item, dict) and item.get("url") == url:
+                content = item.get("text")
+                highlights = item.get("highlights")
+                if (
+                    isinstance(content, str)
+                    and content.strip()
+                    or isinstance(highlights, list)
+                    and any(
+                        isinstance(part, str) and part.strip() for part in highlights
+                    )
+                ):
+                    return WebContentResponse(
+                        text=content if isinstance(content, str) else "",
+                        highlights=tuple(
+                            part.strip()
+                            for part in highlights
+                            if isinstance(part, str) and part.strip()
+                        )
+                        if isinstance(highlights, list)
+                        else (),
+                        request_id=_optional_string(body.get("requestId")),
+                        estimated_cost_usd=_cost_total(body.get("costDollars")),
+                    )
+        raise WebSearchError("Exa contents returned no text for the source")
+
+    def _parse_hit(self, raw: Any, domains: tuple[str, ...]) -> WebSearchHit | None:
         if not isinstance(raw, dict):
             return None
         url = _optional_string(raw.get("url"))
-        if not url or not _allowed_https_url(url, self._allowed_domains):
+        if not url or not _allowed_https_url(url, domains):
             return None
         title = _optional_string(raw.get("title")) or urlparse(url).netloc
         highlights = raw.get("highlights")

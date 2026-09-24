@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import secrets
 import time
@@ -219,11 +220,13 @@ def _final_summary(event: dict) -> dict[str, object]:
     retrieval = data.get("retrieval_diagnostics") or {}
     full_text = data.get("full_text_diagnostics") or {}
     web_search = data.get("web_search_diagnostics") or {}
+    web_read = data.get("web_read_diagnostics") or {}
     return {
         "brief_latency_ms": data.get("latency_ms"),
         "warnings": data.get("warnings", []),
         "cited_papers": len(data.get("cited_papers", [])),
         "cited_web_sources": len(data.get("cited_web_sources", [])),
+        "cited_web_passages": len(data.get("cited_web_passages", [])),
         "retrieved": retrieval.get("returned"),
         "backfilled": retrieval.get("backfilled"),
         "corpus_size": retrieval.get("corpus_size"),
@@ -238,6 +241,10 @@ def _final_summary(event: dict) -> dict[str, object]:
         "web_search_returned": web_search.get("returned"),
         "web_search_failed": web_search.get("failed"),
         "web_search_cost_usd": web_search.get("estimated_cost_usd"),
+        "web_read_attempted": web_read.get("attempted"),
+        "web_read_succeeded": web_read.get("succeeded"),
+        "web_read_failed": web_read.get("failed"),
+        "web_read_cost_usd": web_read.get("estimated_cost_usd"),
         "llm_call_count": usage.get("llm_call_count"),
         "tool_call_count": usage.get("tool_call_count"),
         "input_tokens": usage.get("input_tokens"),
@@ -609,6 +616,9 @@ def create_app(initial_services: Services | None = None) -> FastAPI:
                         status = "completed"
                         final_summary = _final_summary(enriched)
                     yield format_sse_event(enriched)
+            except asyncio.CancelledError:
+                status = "abandoned"
+                raise
             except Exception as exc:
                 status = "error"
                 services.run_records.event(

@@ -20,10 +20,12 @@ from src.llm import ToolCall, ToolSpec
 from src.models import (
     BriefRequest,
     CitedPaper,
+    CitedWebPassage,
     CitedWebSource,
     FullTextDiagnostics,
     RetrievalDiagnostics,
     SearchResponseItem,
+    WebReadDiagnostics,
     WebSearchDiagnostics,
 )
 from src.web_search import WebSearchError
@@ -45,7 +47,7 @@ _ARXIV_VERSION_SUFFIX = re.compile(r"v\d+$")
 _INLINE_CITATION_RE = re.compile(
     r"\[(\d{4}\.\d{4,5}(?:v\d+)?|[a-z][a-z\-]+(?:\.[A-Z]{2})?/\d{7})\]"
 )
-_WEB_CITATION_RE = re.compile(r"\[(web-\d+)\](?:\([^)]+\))?")
+_WEB_CITATION_RE = re.compile(r"\[(web-\d+(?::p\d+)?)\](?:\([^)]+\))?")
 
 
 def linkify_inline_citations(text: str, url_for: Callable[[str], str | None]) -> str:
@@ -95,6 +97,26 @@ def _build_search_embedding_text(
     return "\n".join(lines)
 
 
+def _web_passage_chunks(text: str, limit: int = 750) -> list[str]:
+    """Split source excerpts at sentence or word boundaries when possible."""
+    remaining = re.sub(r"\s+", " ", text).strip()
+    chunks = []
+    while remaining:
+        if len(remaining) <= limit:
+            chunks.append(remaining)
+            break
+        sentence_end = max(
+            remaining.rfind(mark, 0, limit) for mark in (". ", "? ", "! ")
+        )
+        word_end = remaining.rfind(" ", 0, limit)
+        cut = sentence_end + 1 if sentence_end >= limit // 3 else word_end
+        if cut < limit // 2:
+            cut = limit
+        chunks.append(remaining[:cut].strip())
+        remaining = remaining[cut:].strip()
+    return chunks
+
+
 class ResearchToolset:
     """Adapts :class:`ResearchTools` into model-callable tools for one brief run.
 
@@ -113,7 +135,10 @@ class ResearchToolset:
         self._tools = tools
         self._request = request
         self._on_llm_turn = on_llm_turn
-        self._recency_sensitive = has_recency_intent(request)
+        self._engineering_docs = request.evidence_profile == "engineering_docs"
+        self._recency_sensitive = (
+            has_recency_intent(request) and not self._engineering_docs
+        )
         self._recency_backfill_attempted = False
         self._recency_source_ids: list[str] = []
         self._recency_ranked_ids: list[str] = []
@@ -124,6 +149,12 @@ class ResearchToolset:
         self._web_search_calls = 0
         self._web_search_failures = 0
         self._web_search_cost_usd = 0.0
+        self._web_passages: dict[str, CitedWebPassage] = {}
+        self._web_read_attempted: set[str] = set()
+        self._web_read_succeeded: set[str] = set()
+        self._web_read_failed: set[str] = set()
+        self._web_read_cache: dict[str, list[dict[str, str]]] = {}
+        self._web_read_cost_usd = 0.0
         self._ingested_ids: set[str] = set()
         # Search queries already auto-backfilled this run, so a repeated search
         # for the same topic does not re-hit arXiv.
@@ -145,12 +176,18 @@ class ResearchToolset:
 
     @property
     def specs(self) -> list[ToolSpec]:
+        if self._engineering_docs:
+            if self.web_search_required:
+                return [self._search_sources_spec()]
+            return [*self.discovery_specs, *self.read_only_specs]
         if self.web_search_required:
             return [self._web_search_spec()]
         return [*self.discovery_specs, *self.read_only_specs]
 
     @property
     def discovery_specs(self) -> list[ToolSpec]:
+        if self._engineering_docs:
+            return [self._search_sources_spec()] if self.web_search_available else []
         paper_specs = [
             self._search_papers_spec(),
             self._fetch_arxiv_spec(),
@@ -161,6 +198,8 @@ class ResearchToolset:
 
     @property
     def read_only_specs(self) -> list[ToolSpec]:
+        if self._engineering_docs:
+            return [self._read_source_spec()] if self._web_sources else []
         return [
             self._get_paper_details_spec(),
             self._get_full_text_spec(),
@@ -168,11 +207,49 @@ class ResearchToolset:
 
     @property
     def full_text_specs(self) -> list[ToolSpec]:
+        if self._engineering_docs:
+            return self.read_only_specs
         return [self._get_full_text_spec()]
 
     @property
     def details_specs(self) -> list[ToolSpec]:
+        if self._engineering_docs:
+            return []
         return [self._get_paper_details_spec()]
+
+    @staticmethod
+    def _search_sources_spec() -> ToolSpec:
+        return ToolSpec(
+            name="search_sources",
+            description=(
+                "Search approved official documentation and independent benchmark "
+                "sites for a backend implementation decision. Read promising "
+                "sources before making a recommendation."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "max_results": {"type": "integer", "default": 5},
+                },
+                "required": ["query"],
+            },
+        )
+
+    @staticmethod
+    def _read_source_spec() -> ToolSpec:
+        return ToolSpec(
+            name="read_source",
+            description=(
+                "Read an already found source by its web-N id. Returns bounded "
+                "passages with web-N:pK ids for claim-level citations."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {"source_id": {"type": "string"}},
+                "required": ["source_id"],
+            },
+        )
 
     @staticmethod
     def _search_papers_spec() -> ToolSpec:
@@ -320,6 +397,23 @@ class ResearchToolset:
         args = tool_call.arguments or {}
         if not isinstance(args, dict):
             return self._invalid_args("tool arguments must be a JSON object")
+        if self._engineering_docs:
+            if tool_call.name == "search_sources":
+                query = self._string_arg(args, "query")
+                if query is None:
+                    return self._invalid_args("query must be a non-empty string")
+                max_results = self._bounded_int_arg(
+                    args, "max_results", default=5, minimum=1, maximum=5
+                )
+                if max_results is None:
+                    return self._invalid_args("max_results must be an integer")
+                return self._web_search(query, max_results)
+            if tool_call.name == "read_source":
+                source_id = self._string_arg(args, "source_id")
+                if source_id is None:
+                    return self._invalid_args("source_id must be a non-empty string")
+                return self._read_source(source_id)
+            return json.dumps({"error": "tool not available in engineering_docs"}), {}
         if tool_call.name == "search_papers":
             query = self._string_arg(args, "query")
             if query is None:
@@ -673,12 +767,18 @@ class ResearchToolset:
                 json.dumps(
                     {
                         "error": "web search is unavailable",
-                        "hint": "Continue with arXiv evidence and state the gap.",
+                        "hint": "State the missing approved evidence."
+                        if self._engineering_docs
+                        else "Continue with arXiv evidence and state the gap.",
                     }
                 ),
                 {"returned": 0, "unavailable": True},
             )
-        effective_query = build_current_web_query(self._request, query)
+        effective_query = (
+            query
+            if self._engineering_docs
+            else build_current_web_query(self._request, query)
+        )
         cache_key = effective_query.casefold()
         cached = self._web_search_results_by_query.get(cache_key)
         if cached is not None:
@@ -698,16 +798,22 @@ class ResearchToolset:
         self._web_search_calls += 1
         date_range = self._request.date_range
         try:
-            response = provider.search(
-                effective_query,
-                max_results=min(max_results, _MAX_WEB_RESULTS),
-                start_published_date=date_range.start if date_range else None,
-                end_published_date=date_range.end if date_range else None,
-            )
+            kwargs: dict[str, Any] = {
+                "max_results": min(max_results, _MAX_WEB_RESULTS),
+                "start_published_date": date_range.start if date_range else None,
+                "end_published_date": date_range.end if date_range else None,
+            }
+            if self._engineering_docs:
+                kwargs["allowed_domains"] = (
+                    self._tools.settings.engineering_source_domains
+                )
+            response = provider.search(effective_query, **kwargs)
         except (WebSearchError, ValueError) as exc:
             self._web_search_failures += 1
             warning = (
-                "Web search was unavailable; the run continued with arXiv evidence "
+                f"Approved source search failed ({exc})."
+                if self._engineering_docs
+                else "Web search was unavailable; the run continued with arXiv evidence "
                 f"only ({exc})."
             )
             return (
@@ -715,7 +821,9 @@ class ResearchToolset:
                     {
                         "error": "web_search_failed",
                         "message": str(exc),
-                        "hint": "Continue with arXiv evidence and state the gap.",
+                        "hint": "State the missing approved evidence."
+                        if self._engineering_docs
+                        else "Continue with arXiv evidence and state the gap.",
                     }
                 ),
                 {
@@ -744,18 +852,22 @@ class ResearchToolset:
                 self._web_sources[source_id] = source
                 self._web_source_ids_by_url[hit.url] = source_id
             source = self._web_sources[source_id]
-            sources.append(
-                {
-                    "id": source.id,
-                    "title": source.title,
-                    "url": str(source.url),
-                    "published_date": source.published_date,
-                    "author": source.author,
-                    "retrieved_at": source.retrieved_at.isoformat(),
-                    "highlight": hit.snippet,
-                    "citation": f"[{source.id}]",
-                }
-            )
+            item = {
+                "id": source.id,
+                "title": source.title,
+                "url": str(source.url),
+                "published_date": source.published_date,
+                "author": source.author,
+                "retrieved_at": source.retrieved_at.isoformat(),
+                "highlight": hit.snippet,
+            }
+            if self._engineering_docs:
+                item["hint"] = (
+                    "Search preview only; read_source returns citable passages."
+                )
+            else:
+                item["citation"] = f"[{source.id}]"
+            sources.append(item)
         self._web_search_results_by_query[cache_key] = sources
         return (
             json.dumps(
@@ -777,6 +889,83 @@ class ResearchToolset:
                 "estimated_cost_usd": response.estimated_cost_usd,
             },
         )
+
+    def _read_source(self, source_id: str) -> tuple[str, dict[str, Any]]:
+        source = self._web_sources.get(source_id)
+        if source is None:
+            return (
+                json.dumps(
+                    {
+                        "error": "unknown source id",
+                        "available_ids": self.web_source_ids(),
+                    }
+                ),
+                {"read": False, "bad_id": True},
+            )
+        if source_id in self._web_read_cache:
+            passages = self._web_read_cache[source_id]
+            return json.dumps(
+                {"source_id": source_id, "passages": passages, "cached": True}
+            ), {"read": bool(passages), "cached": True}
+        if self.fulltext_budget_reached:
+            return json.dumps({"error": "source read budget exhausted"}), {
+                "read": False,
+                "budget_exhausted": True,
+            }
+        self._web_read_attempted.add(source_id)
+        provider = self._tools.web_search
+        if provider is None:
+            return json.dumps({"error": "web source reader is unavailable"}), {
+                "read": False,
+                "unavailable": True,
+            }
+        try:
+            response = provider.read(
+                str(source.url),
+                query=self._request.research_question,
+                allowed_domains=self._tools.settings.engineering_source_domains,
+            )
+        except (WebSearchError, ValueError) as exc:
+            self._web_read_failed.add(source_id)
+            warning = f"Could not read source {source_id}: {exc}"
+            return json.dumps({"error": str(exc), "source_id": source_id}), {
+                "read": False,
+                "code": "web_read_failed",
+                "warning": warning,
+            }
+        self._web_read_cost_usd += response.estimated_cost_usd
+        text_parts = response.highlights or tuple(
+            part.strip() for part in re.split(r"\n\s*\n", response.text) if part.strip()
+        )
+        passages: list[dict[str, str]] = []
+        total_chars = 0
+        for part in text_parts:
+            for fragment in _web_passage_chunks(part):
+                if len(fragment) < 40 or total_chars + len(fragment) > 12000:
+                    break
+                passage_id = f"{source_id}:p{len(passages) + 1}"
+                passage = CitedWebPassage(
+                    id=passage_id, source_id=source_id, text=fragment
+                )
+                self._web_passages[passage_id] = passage
+                passages.append({"id": passage_id, "text": fragment})
+                total_chars += len(fragment)
+                if len(passages) >= 16:
+                    break
+            if len(passages) >= 16 or total_chars >= 12000:
+                break
+        self._web_read_cache[source_id] = passages
+        if not passages:
+            self._web_read_failed.add(source_id)
+            return json.dumps({"error": "source had no usable passages"}), {
+                "read": False,
+                "code": "web_read_empty",
+            }
+        self._web_read_succeeded.add(source_id)
+        return json.dumps({"source_id": source_id, "passages": passages}), {
+            "read": True,
+            "passages": len(passages),
+        }
 
     def _get_paper_details(self, paper_ids: Any) -> tuple[str, dict[str, Any]]:
         ids, missing = self._resolve_paper_ids(paper_ids)
@@ -941,7 +1130,9 @@ class ResearchToolset:
 
     @property
     def retrieved_count(self) -> int:
-        return len(self._retrieved)
+        return (
+            len(self._web_sources) if self._engineering_docs else len(self._retrieved)
+        )
 
     @property
     def web_source_count(self) -> int:
@@ -949,22 +1140,44 @@ class ResearchToolset:
 
     @property
     def evidence_source_count(self) -> int:
-        return self.retrieved_count + self.web_source_count
+        return (
+            self.web_source_count
+            if self._engineering_docs
+            else self.retrieved_count + self.web_source_count
+        )
 
     @property
     def fulltext_success_count(self) -> int:
-        return len(self._fulltext_success_ids)
+        return (
+            len(self._web_read_succeeded)
+            if self._engineering_docs
+            else len(self._fulltext_success_ids)
+        )
 
     @property
     def fulltext_attempt_count(self) -> int:
-        return len(self._fulltext_attempted_ids)
+        return (
+            len(self._web_read_attempted)
+            if self._engineering_docs
+            else len(self._fulltext_attempted_ids)
+        )
 
     @property
     def fulltext_error_count(self) -> int:
-        return self._fulltext_error_count
+        return (
+            len(self._web_read_failed)
+            if self._engineering_docs
+            else self._fulltext_error_count
+        )
 
     @property
     def fulltext_error_counts(self) -> dict[str, int]:
+        if self._engineering_docs:
+            return (
+                {"web_read_failed": len(self._web_read_failed)}
+                if self._web_read_failed
+                else {}
+            )
         return dict(sorted(self._fulltext_error_counts.items()))
 
     @property
@@ -992,7 +1205,13 @@ class ResearchToolset:
         return items
 
     def candidate_ids(self, limit: int = 5) -> list[str]:
+        if self._engineering_docs:
+            return self.web_source_ids()[:limit]
         return [item.paper.id for item in self.retrieved_items[:limit]]
+
+    @property
+    def engineering_docs(self) -> bool:
+        return self._engineering_docs
 
     @property
     def recency_sensitive(self) -> bool:
@@ -1004,7 +1223,9 @@ class ResearchToolset:
 
     @property
     def web_search_available(self) -> bool:
-        return self._recency_sensitive and self._tools.web_search is not None
+        return (
+            self._recency_sensitive or self._engineering_docs
+        ) and self._tools.web_search is not None
 
     @property
     def web_search_required(self) -> bool:
@@ -1022,6 +1243,8 @@ class ResearchToolset:
         return list(self._web_sources)
 
     def has_grounded_web_citation(self, text: str) -> bool:
+        if self._engineering_docs:
+            return any(f"[{passage_id}]" in text for passage_id in self._web_passages)
         return any(f"[{source_id}]" in text for source_id in self._web_sources)
 
     def cited_papers(self, brief_text: str) -> list[CitedPaper]:
@@ -1045,8 +1268,22 @@ class ResearchToolset:
         return [
             source
             for source_id, source in self._web_sources.items()
-            if f"[{source_id}]" in brief_text
+            if f"[{source_id}]" in brief_text or f"[{source_id}:p" in brief_text
         ]
+
+    def cited_web_passages(self, brief_text: str) -> list[CitedWebPassage]:
+        return [
+            passage
+            for passage_id, passage in self._web_passages.items()
+            if f"[{passage_id}]" in brief_text
+        ]
+
+    def available_web_passages(
+        self, *, cited_text: str = "", limit: int = 16
+    ) -> list[CitedWebPassage]:
+        passages = list(self._web_passages.values())
+        passages.sort(key=lambda passage: f"[{passage.id}]" not in cited_text)
+        return passages[:limit]
 
     def filter_ungrounded_citations(self, brief_text: str) -> tuple[str, list[str]]:
         """Strip paper or web citations to evidence not retrieved this run.
@@ -1069,7 +1306,9 @@ class ResearchToolset:
 
         def _replace_web(match: re.Match[str]) -> str:
             source_id = match.group(1)
-            if source_id in self._web_sources:
+            if source_id in self._web_passages:
+                return f"[{source_id}]"
+            if source_id in self._web_sources and not self._engineering_docs:
                 return f"[{source_id}]"
             ungrounded.append(source_id)
             return ""
@@ -1107,11 +1346,12 @@ class ResearchToolset:
         linked = linkify_inline_citations(brief_text, url_for)
 
         def _link_web(match: re.Match[str]) -> str:
-            source_id = match.group(1)
+            citation_id = match.group(1)
+            source_id = citation_id.split(":", 1)[0]
             source = self._web_sources.get(source_id)
             if source is None:
                 return match.group(0)
-            return f"[{source_id}]({source.url})"
+            return f"[{citation_id}]({source.url})"
 
         return _WEB_CITATION_RE.sub(_link_web, linked)
 
@@ -1120,7 +1360,7 @@ class ResearchToolset:
         return RetrievalDiagnostics(
             query=self._request.research_question,
             requested_k=self._max_requested_k or self._request.max_papers,
-            returned=len(self._retrieved),
+            returned=self.retrieved_count,
             retrieval_latency_ms=self._search_latency_ms,
             min_score=min(scores) if scores else None,
             max_score=max(scores) if scores else None,
@@ -1138,11 +1378,15 @@ class ResearchToolset:
                 if self._recency_sensitive and self.web_search_succeeded
                 else "arxiv"
                 if self._recency_sensitive
+                else "web"
+                if self._engineering_docs and self.web_search_succeeded
                 else None
             ),
         )
 
     def fulltext_diagnostics(self) -> FullTextDiagnostics:
+        if self._engineering_docs:
+            return FullTextDiagnostics()
         return FullTextDiagnostics(
             attempted=self.fulltext_attempt_count,
             succeeded=self.fulltext_success_count,
@@ -1165,4 +1409,12 @@ class ResearchToolset:
                 else None
             ),
             estimated_cost_usd=round(self._web_search_cost_usd, 8),
+        )
+
+    def web_read_diagnostics(self) -> WebReadDiagnostics:
+        return WebReadDiagnostics(
+            attempted=len(self._web_read_attempted),
+            succeeded=len(self._web_read_succeeded),
+            failed=len(self._web_read_failed),
+            estimated_cost_usd=round(self._web_read_cost_usd, 8),
         )

@@ -146,6 +146,18 @@ curl -N -X POST http://localhost:8000/briefs/stream \
   -d '{"research_question":"How should teams communicate uncertainty when neural models support technical decisions?","domain":"cs.LG","max_papers":6}'
 ```
 
+For backend implementation decisions, set `evidence_profile` to
+`engineering_docs`. This profile searches approved documentation and benchmark
+domains, reads selected pages, and cites exact run-scoped passages (`web-N:pK`).
+It requires Exa and a configured LLM provider; if either is unavailable, the
+brief abstains with a degraded status.
+
+```bash
+curl -N -X POST http://localhost:8000/briefs/stream \
+  -H 'content-type: application/json' \
+  -d '{"research_question":"Should a FastAPI service use BackgroundTasks or Celery for multi-minute CPU jobs?","constraints":["jobs must survive process restarts"],"evidence_profile":"engineering_docs"}'
+```
+
 `POST /ingest` skips arXiv ids already present by default. Set
 `"refresh_existing": true` to refresh their metadata and embeddings explicitly.
 
@@ -225,7 +237,7 @@ It writes JSONL to `evals/reports/latest.jsonl` and a README-ready Markdown tabl
 For a repeatable live-model cost check without Qdrant, arXiv, or PDF downloads, use the fixture corpus while keeping the configured LLM provider:
 
 ```bash
-LLM_PROVIDER=openai OPENAI_BASE_URL=https://api.deepseek.com OPENAI_MODEL=deepseek-v4-flash \
+LLM_PROVIDER=openai OPENAI_BASE_URL=https://api.deepseek.com OPENAI_MODEL=deepseek-flash \
   uv run python evals/run_eval.py --fixture-corpus
 ```
 
@@ -242,14 +254,23 @@ The gate fails on missing fixture coverage, zero-hit retrieval, warnings,
 hallucinated citations, or inappropriate uncertainty signaling. It validates
 offline retrieval and response contracts; full-text usage remains a live-agent
 metric because the no-key fallback does not run the tool loop.
+The zero fabricated-citation count on this gate is specific to synthetic
+fixtures. It is not a production reliability estimate or evidence that the
+service improves an engineer's decision workflow.
 
-When `OPENAI_BASE_URL=https://api.deepseek.com` and `OPENAI_MODEL=deepseek-v4*`,
+The backend-decision workflow evaluation and internal-pilot protocol are in
+[docs/workflow-evaluation.md](docs/workflow-evaluation.md). They compare the
+agent with one search-plus-LLM call, inspect cited passages against consequential
+claims, and record corrections and abandoned runs. No six-case result or pilot
+outcome is reported until real, sanitised decisions and reviews are collected.
+
+When `OPENAI_BASE_URL=https://api.deepseek.com` and `OPENAI_MODEL=deepseek-flash`,
 the OpenAI-compatible adapter disables DeepSeek thinking mode so the agent receives
 normal assistant `content` and tool calls instead of spending the output budget on
 reasoning-only fields.
 
-DeepSeek V4 Flash and Pro costs use built-in cache-hit, cache-miss, and output
-tariffs. Set `ESTIMATED_INPUT_TOKEN_COST_PER_1K`,
+DeepSeek Flash (V4.1) and V4 Pro cost estimates use dated peak/off-peak,
+cache-hit, cache-miss, and output tariffs. Set `ESTIMATED_INPUT_TOKEN_COST_PER_1K`,
 `ESTIMATED_CACHED_INPUT_TOKEN_COST_PER_1K`, and
 `ESTIMATED_OUTPUT_TOKEN_COST_PER_1K` to override them or price another compatible
 endpoint. Offline deterministic fallbacks report zero cost. Langfuse records each
@@ -289,7 +310,7 @@ collection.
 Current verification:
 
 ```text
-184 passed, 1 warning locally on Python 3.12; ruff check and format clean;
+208 passed, 1 warning locally on Python 3.12; ruff check and format clean;
 7-case offline core quality gate passing
 ```
 

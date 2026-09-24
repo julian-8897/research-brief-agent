@@ -832,6 +832,13 @@
         color: var(--muted);
       }
 
+      .citation-passage {
+        margin-top: 8px;
+        font-size: 12.5px;
+        line-height: 1.5;
+        color: var(--muted);
+      }
+
       .diagnostic-row .paper-meta {
         margin-top: 0;
       }
@@ -1214,6 +1221,13 @@
                     <input id="max-papers" type="number" min="1" max="50" value="6" />
                   </div>
                 </div>
+                <div>
+                  <label for="evidence-profile">Evidence</label>
+                  <select id="evidence-profile">
+                    <option value="literature">Research papers</option>
+                    <option value="engineering_docs">Engineering documentation</option>
+                  </select>
+                </div>
                 <div class="inline-grid">
                   <div>
                     <label for="brief-type">Brief type</label>
@@ -1583,7 +1597,8 @@ Track latency, cost, and operational risks.</textarea>
             constraints: $("#constraints").value.split("\n").map((item) => item.trim()).filter(Boolean),
             max_papers: Number($("#max-papers").value),
             brief_type: $("#brief-type").value,
-            research_depth: $("#research-depth").value
+            research_depth: $("#research-depth").value,
+            evidence_profile: $("#evidence-profile").value
           };
           const response = await fetch("/briefs/stream", {
             method: "POST",
@@ -1732,21 +1747,23 @@ Track latency, cost, and operational risks.</textarea>
         const diagnostics = data.retrieval_diagnostics || {};
         const fullText = data.full_text_diagnostics || {};
         const webSearch = data.web_search_diagnostics || {};
-        elements.metricState.textContent = "complete";
+        const webRead = data.web_read_diagnostics || {};
+        const hasWarnings = (data.warnings || []).length > 0;
+        elements.metricState.textContent = hasWarnings ? "degraded" : "complete";
         elements.metricLatency.textContent = formatMs(data.latency_ms);
         elements.metricLlm.textContent = String(usage.llm_call_count ?? state.eventCounts.llm_turn);
         elements.metricTools.textContent = String(usage.tool_call_count ?? state.eventCounts.tool_call);
         elements.metricTokens.textContent = `${usage.input_tokens || 0} / ${usage.output_tokens || 0}`;
         elements.metricCost.textContent = formatMoney(Number(usage.estimated_cost_usd || 0));
-        elements.memoTag.textContent = "complete";
+        elements.memoTag.textContent = hasWarnings ? "with warnings" : "complete";
         elements.memo.innerHTML = renderMarkdown(data.final_brief || "");
-        setStatus(elements.briefStatus, `Completed in ${formatMs(data.latency_ms)}.`);
-        renderCitations(data.cited_papers || [], data.cited_web_sources || []);
+        setStatus(elements.briefStatus, `Completed${hasWarnings ? " with warnings" : ""} in ${formatMs(data.latency_ms)}.`);
+        renderCitations(data.cited_papers || [], data.cited_web_sources || [], data.cited_web_passages || []);
         renderWarnings(data.warnings || []);
-        renderDiagnostics(diagnostics, fullText, webSearch, usage, data.langfuse_trace_url);
+        renderDiagnostics(diagnostics, fullText, webSearch, webRead, usage, data.langfuse_trace_url);
       }
 
-      function renderCitations(citations, webSources) {
+      function renderCitations(citations, webSources, webPassages) {
         if (!citations.length && !webSources.length) {
           elements.citations.innerHTML = '<div class="empty-state">No cited sources.</div>';
           return;
@@ -1763,16 +1780,20 @@ Track latency, cost, and operational risks.</textarea>
         }).join("");
         const webRows = webSources.map((source) => {
           const date = source.published_date || "date unavailable";
+          const passages = webPassages.filter((passage) => passage.source_id === source.id).map((passage) => `
+            <div class="citation-passage"><strong>${escapeHtml(passage.id)}</strong> ${escapeHtml(passage.text)}</div>
+          `).join("");
           return `
             <div class="citation-row">
               <div class="citation-title"><a href="${escapeHtml(source.url)}" target="_blank" rel="noreferrer">${escapeHtml(source.title)}</a></div>
               <div class="citation-meta">${escapeHtml(source.id)} | web | ${escapeHtml(date)}</div>
+              ${passages}
             </div>
           `;
         }).join("");
         elements.citations.innerHTML = [
           paperRows ? `<div class="source-group-title">Academic papers</div>${paperRows}` : "",
-          webRows ? `<div class="source-group-title">Current web sources</div>${webRows}` : ""
+          webRows ? `<div class="source-group-title">Web sources</div>${webRows}` : ""
         ].join("");
       }
 
@@ -1786,7 +1807,7 @@ Track latency, cost, and operational risks.</textarea>
         `).join("");
       }
 
-      function renderDiagnostics(diagnostics, fullText, webSearch, usage, traceUrl) {
+      function renderDiagnostics(diagnostics, fullText, webSearch, webRead, usage, traceUrl) {
         const errorCounts = fullText.error_counts || {};
         const errorSummary = Object.keys(errorCounts).length
           ? Object.entries(errorCounts).map(([key, value]) => `${key}: ${value}`).join(", ")
@@ -1810,6 +1831,8 @@ Track latency, cost, and operational risks.</textarea>
           ["Web results", webSearch.returned ?? 0],
           ["Web failures", webSearch.failed ?? 0],
           ["Web cost", formatMoney(Number(webSearch.estimated_cost_usd || 0))],
+          ["Web reads", `${webRead.succeeded ?? 0} ok / ${webRead.failed ?? 0} failed / ${webRead.attempted ?? 0} attempted`],
+          ["Web read cost", formatMoney(Number(webRead.estimated_cost_usd || 0))],
           ["Input tokens", usage.input_tokens ?? 0],
           ["Cached input tokens", usage.cache_hit_input_tokens ?? 0],
           ["Uncached input tokens", usage.cache_miss_input_tokens ?? 0],

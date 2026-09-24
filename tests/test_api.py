@@ -162,7 +162,10 @@ def test_index_includes_responsive_markdown_table_rendering():
     assert '<option value="deep">Deep · 5 searches</option>' in response.text
     assert 'research_depth: $("#research-depth").value' in response.text
     assert "data.cited_web_sources || []" in response.text
-    assert "Current web sources" in response.text
+    assert "Web sources" in response.text
+    assert 'id="evidence-profile"' in response.text
+    assert 'evidence_profile: $("#evidence-profile").value' in response.text
+    assert "data.cited_web_passages || []" in response.text
     assert "web_search_diagnostics" in response.text
     assert 'id="health-web"' in response.text
     assert "Web fetch" in response.text

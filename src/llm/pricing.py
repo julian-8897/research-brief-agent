@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime, time
 from urllib.parse import urlparse
 
 from src.settings import Settings
@@ -21,24 +22,16 @@ _GENERIC_PRICING = TokenPricing(
     source="generic_fallback",
 )
 
-_DEEPSEEK_PRICING = {
-    "deepseek-v4-flash": TokenPricing(
-        input_per_1k=0.00014,
-        cached_input_per_1k=0.0000028,
-        output_per_1k=0.00028,
-        source="deepseek_official_2026-07-26",
-    ),
-    "deepseek-v4-pro": TokenPricing(
-        input_per_1k=0.000435,
-        cached_input_per_1k=0.000003625,
-        output_per_1k=0.00087,
-        source="deepseek_official_2026-07-26",
-    ),
+_DEEPSEEK_RATES_PER_MILLION = {
+    "deepseek-flash": ((0.15, 0.003, 0.6), (0.3, 0.006, 1.2)),
+    "deepseek-v4-pro": ((0.66, 0.022, 1.98), (1.32, 0.044, 3.96)),
 }
 
 
-def resolve_token_pricing(settings: Settings, model: str | None) -> TokenPricing:
-    pricing = _provider_pricing(settings, model) or _GENERIC_PRICING
+def resolve_token_pricing(
+    settings: Settings, model: str | None, *, at: datetime | None = None
+) -> TokenPricing:
+    pricing = _provider_pricing(settings, model, at=at) or _GENERIC_PRICING
     input_rate = settings.estimated_input_token_cost_per_1k
     cached_rate = settings.estimated_cached_input_token_cost_per_1k
     output_rate = settings.estimated_output_token_cost_per_1k
@@ -80,10 +73,31 @@ def estimate_token_cost(
     )
 
 
-def _provider_pricing(settings: Settings, model: str | None) -> TokenPricing | None:
+def _provider_pricing(
+    settings: Settings, model: str | None, *, at: datetime | None = None
+) -> TokenPricing | None:
     if settings.llm_provider.casefold() != "openai" or not settings.openai_base_url:
         return None
     hostname = urlparse(settings.openai_base_url).hostname or ""
-    if not hostname.endswith("deepseek.com"):
+    if hostname != "deepseek.com" and not hostname.endswith(".deepseek.com"):
         return None
-    return _DEEPSEEK_PRICING.get((model or settings.openai_model).casefold())
+    name = (model or settings.openai_model).casefold()
+    if name == "deepseek-v4-flash":
+        name = "deepseek-flash"
+    rates = _DEEPSEEK_RATES_PER_MILLION.get(name)
+    if rates is None:
+        return None
+    instant = at or datetime.now(UTC)
+    if instant.tzinfo is None:
+        raise ValueError("pricing timestamp must include a timezone")
+    instant = instant.astimezone(UTC)
+    peak = instant.weekday() < 5 and (
+        time(1) <= instant.time() < time(4) or time(6) <= instant.time() < time(10)
+    )
+    input_rate, cached_rate, output_rate = rates[1 if peak else 0]
+    return TokenPricing(
+        input_per_1k=input_rate / 1000,
+        cached_input_per_1k=cached_rate / 1000,
+        output_per_1k=output_rate / 1000,
+        source=f"deepseek_official_2026-09-24_{'peak' if peak else 'offpeak'}",
+    )

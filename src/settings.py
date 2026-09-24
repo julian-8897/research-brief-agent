@@ -27,6 +27,21 @@ _DEFAULT_WEB_SEARCH_DOMAINS = (
     "aider.chat",
 )
 
+_DEFAULT_ENGINEERING_SOURCE_DOMAINS = (
+    "fastapi.tiangolo.com",
+    "docs.python.org",
+    "docs.celeryq.dev",
+    "docs.sqlalchemy.org",
+    "redis.io",
+    "postgresql.org",
+    "docs.docker.com",
+    "kafka.apache.org",
+    "docs.aws.amazon.com",
+    "cloud.google.com",
+    "learn.microsoft.com",
+    "temporal.io",
+)
+
 # Load a local .env so secrets/config live in a gitignored file rather than the
 # shell. Tests set DISABLE_DOTENV=1 (in tests/conftest.py) to stay hermetic and
 # never pick up real provider credentials. Existing env vars always win.
@@ -177,7 +192,7 @@ class Settings:
     )
 
     openai_api_key: str | None = os.getenv("OPENAI_API_KEY")
-    openai_model: str = os.getenv("OPENAI_MODEL", "deepseek-v4-flash")
+    openai_model: str = os.getenv("OPENAI_MODEL", "deepseek-flash")
     openai_base_url: str | None = os.getenv("OPENAI_BASE_URL")
 
     # Optional bounded web evidence for recency-sensitive runs. The Exa key is
@@ -189,6 +204,9 @@ class Settings:
     web_search_highlight_chars: int = _int_env("WEB_SEARCH_HIGHLIGHT_CHARS", 1200)
     web_search_allowed_domains: tuple[str, ...] = (
         _csv_env("WEB_SEARCH_ALLOWED_DOMAINS") or _DEFAULT_WEB_SEARCH_DOMAINS
+    )
+    engineering_source_domains: tuple[str, ...] = (
+        _csv_env("ENGINEERING_SOURCE_DOMAINS") or _DEFAULT_ENGINEERING_SOURCE_DOMAINS
     )
 
     embedding_model: str = os.getenv("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)

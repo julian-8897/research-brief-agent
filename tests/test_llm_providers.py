@@ -190,7 +190,7 @@ def test_openai_tool_choice_none_keeps_tools_visible(monkeypatch):
     assert result.text == "final"
 
 
-def test_openai_deepseek_v4_disables_thinking(monkeypatch):
+def test_openai_deepseek_flash_disables_thinking(monkeypatch):
     captured = {}
 
     def create(**kwargs):
@@ -219,7 +219,7 @@ def test_openai_deepseek_v4_disables_thinking(monkeypatch):
 
     provider = OpenAICompatibleProvider(
         api_key="k",
-        model="deepseek-v4-flash",
+        model="deepseek-flash",
         max_tokens=100,
         temperature=0.1,
         base_url="https://api.deepseek.com",

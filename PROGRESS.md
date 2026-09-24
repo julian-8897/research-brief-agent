@@ -2,7 +2,39 @@
 
 Living status tracker for Research Brief Agent. Update this as work lands.
 
-_Last updated: 2026-07-26_
+_Last updated: 2026-09-24_
+
+## Backend decision workflow (2026-09-24)
+
+- [x] Added opt-in `engineering_docs` briefs using approved official-documentation
+  and benchmark domains. The agent searches with Exa, reads selected pages, and
+  exposes run-scoped `web-N:pK` passages alongside citations. The literature
+  profile remains the default.
+- [x] Added a separate backend-documentation domain allow-list, source-read
+  diagnostics and cost, browser profile selection, and explicit abstention when
+  no approved passage supports a memo or a live dependency is unavailable.
+- [x] Added a paired live evaluation runner using the same DeepSeek model and
+  the agent's first search results for a one-call baseline. The six-case
+  registration, blinded-order review, claim-support rubric, internal pilot,
+  operational report, and failure cases are documented in
+  `docs/workflow-evaluation.md`. No real case set or pilot results exist yet.
+- [x] Switched the configured local model and code default to `deepseek-flash`,
+  DeepSeek's current V4.1 Flash API name. Updated non-thinking mode and the dated
+  peak/off-peak cache-aware cost estimate. The old V4 Flash name is an alias,
+  not an independently tested model here.
+- [x] A bounded live DeepSeek/Exa smoke searched approved backend sources and
+  read two pages, returning five passages. It also invented a `web-7` citation;
+  the filter removed it and marked the run degraded. Agent latency was 13.7 s;
+  the one-call baseline completed in 7.2 s. This is a failure observation,
+  not a quality or adoption result.
+- [x] A follow-up live smoke reproduced citations to unread search-result ids.
+  Added one bounded citation-repair turn using only read passages. The next live
+  smoke returned eight cited passages after repair; it still carried an explicit
+  degraded warning for the invalid draft citations. Search previews no longer
+  advertise whole-source citation markers in this profile.
+- [ ] Collect six sanitised real backend decisions, complete paired reviews,
+  and run the two-to-four-person internal pilot before making a workflow-value
+  or CV outcome claim.
 
 ## Bounded current-web evidence (2026-07-26)
 

@@ -51,6 +51,7 @@ class BriefRequest(BaseModel):
         "decision_memo"
     )
     research_depth: Literal["quick", "balanced", "deep"] = "balanced"
+    evidence_profile: Literal["literature", "engineering_docs"] = "literature"
 
 
 class SearchResponseItem(BaseModel):
@@ -120,6 +121,19 @@ class CitedWebSource(BaseModel):
     retrieved_at: datetime
 
 
+class CitedWebPassage(BaseModel):
+    id: str
+    source_id: str
+    text: str
+
+
+class WebReadDiagnostics(BaseModel):
+    attempted: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    estimated_cost_usd: float = 0.0
+
+
 class WebSearchDiagnostics(BaseModel):
     available: bool = False
     attempted: bool = False
@@ -134,6 +148,7 @@ class BriefResponse(BaseModel):
     final_brief: str
     cited_papers: list[CitedPaper]
     cited_web_sources: list[CitedWebSource] = Field(default_factory=list)
+    cited_web_passages: list[CitedWebPassage] = Field(default_factory=list)
     retrieval_diagnostics: RetrievalDiagnostics
     full_text_diagnostics: FullTextDiagnostics = Field(
         default_factory=FullTextDiagnostics
@@ -141,6 +156,7 @@ class BriefResponse(BaseModel):
     web_search_diagnostics: WebSearchDiagnostics = Field(
         default_factory=WebSearchDiagnostics
     )
+    web_read_diagnostics: WebReadDiagnostics = Field(default_factory=WebReadDiagnostics)
     latency_ms: float
     token_cost_estimate: UsageEstimate
     langfuse_trace_url: HttpUrl | None = None
